@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Font Mix
+Name[zh_TW]=Font Mix 字體混合
+Name[zh_CN]=Font Mix 字体混合
+Comment=Mix two fonts into a 2:1 monospace family
+Comment[zh_TW]=將兩種字體混合成 2:1 等寬字族，fontconfig spacing 100
+Comment[zh_CN]=将两种字体混合成 2:1 等宽字族，fontconfig spacing 100
+Exec=fontmix %f
+Icon=fontmix
+Terminal=false
+Categories=Utility;Graphics;
+StartupWMClass=fontmix

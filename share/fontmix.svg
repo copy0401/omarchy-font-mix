@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#FFD60A"/>
+  <!-- A narrow Latin letter A and a wide CJK 中 on either side of the cell split. -->
+  <path d="M10 47 L17 17 L24 47 M12.8 37.5 H21.2" fill="none" stroke="#141414" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="29.5" y1="13" x2="29.5" y2="51" stroke="#141414" stroke-width="1.6" stroke-linecap="round" opacity="0.35"/>
+  <rect x="34" y="23" width="21" height="19" rx="1.5" fill="none" stroke="#141414" stroke-width="3.6"/>
+  <line x1="44.5" y1="13" x2="44.5" y2="52" stroke="#141414" stroke-width="3.6" stroke-linecap="round"/>
+</svg>
