@@ -29,16 +29,21 @@ user's fonts directory and a fontconfig scan rule to the user's `conf.d` when
 the user presses Mix. No `sudo`, no privileged process control, no
 download-and-execute.
 
-Update after the latest maintainer review (0.2.3): the transaction journal is
-now fully written and fsynced to an exclusive staging file and published
+Update after the latest maintainer review (0.2.4): the transaction journal is
+fully written and fsynced to an exclusive staging file and published
 atomically with a hard link before either output is replaced, so an
-interruption cannot leave a truncated journal that blocks retry. Recovery and
-rollback now run a read-only preflight over both targets: a backup is restored
-only when its checksum matches the recorded old file and the destination still
-matches the interrupted update's new file; externally modified destinations
-or mismatched backups are left intact and reported while the journal is kept.
-Backups orphaned by a crash before the journal write are cleaned up, and a
-failure in `fc-cache` or the spacing verification now rolls the newly
+interruption cannot leave a truncated journal that blocks retry. The journal
+is written before any backup is created, and it records the backup names and
+expected contents; backups are only removed when their checksum still matches
+what the transaction recorded, never by name alone. Recovery and rollback run
+a read-only preflight over both targets: a backup is restored only when its
+checksum matches the recorded old file and the destination still matches the
+interrupted update's new file; externally modified destinations or mismatched
+backups are left intact and reported while the journal is kept. Verification
+success is persisted in the journal before the backups go away, and an
+interruption after publication completes `fc-cache` and spacing verification
+while those backups are still available, rolling back if verification fails.
+A failure in `fc-cache` or the spacing verification also rolls the newly
 published pair back instead of reporting failure with files left changed.
 Family names are validated before any drawing (120-character limit, no comma,
 control, or non-XML characters) and XML comments are made well-formed; a blank

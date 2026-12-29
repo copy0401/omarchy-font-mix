@@ -299,26 +299,29 @@ def publication_locks(fonts_dir, config_dir):
                 os.close(fd)
 
 
-def create_backup(path):
-    """Hard-link an existing output to a fresh unpredictable sibling name."""
+def plan_backup(path):
+    """Choose the unpredictable backup name the journal will record."""
     directory = os.path.dirname(path)
     base = os.path.basename(path)
     for _ in range(32):
         candidate = os.path.join(directory, ".%s.%s.bak" % (base, secrets.token_hex(8)))
+        if not os.path.lexists(candidate):
+            return candidate
+    raise RuntimeError("could not plan a backup for %s" % path)
+
+
+def create_backup(path, backup, old_sha):
+    """Hard-link the current output to the backup name the journal records."""
+    try:
+        os.link(path, backup, follow_symlinks=False)
+    except OSError as error:
+        raise RuntimeError("cannot back up %s: %s" % (path, error))
+    if os.path.islink(backup) or not os.path.isfile(backup) or sha256_file(backup) != old_sha:
         try:
-            os.link(path, candidate, follow_symlinks=False)
-        except FileExistsError:
-            continue
-        except OSError as error:
-            raise RuntimeError("cannot back up %s: %s" % (path, error))
-        if os.path.islink(candidate) or not os.path.isfile(candidate):
-            try:
-                os.unlink(candidate)
-            except OSError:
-                pass
-            raise RuntimeError("refusing to back up non-regular file %s" % path)
-        return candidate
-    raise RuntimeError("could not create a backup for %s" % path)
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise RuntimeError("refusing to keep a backup that does not match %s" % path)
 
 
 def write_journal(path, journal):
@@ -348,6 +351,42 @@ def write_journal(path, journal):
                 pass
 
 
+def replace_journal(path, journal, previous):
+    """Atomically replace the journal only while it still holds `previous`."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise RuntimeError("transaction journal %s is too large" % path)
+        current = json.loads(raw.decode("utf-8"))
+    except RuntimeError:
+        raise
+    except Exception as error:
+        raise RuntimeError("cannot read transaction journal %s: %s" % (path, error))
+    if current != previous:
+        raise RuntimeError("transaction journal %s changed before it could be updated" % path)
+    data = json.dumps(journal, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    temporary = stage_file(path, 0o600, lambda handle: handle.write(data))
+    try:
+        os.replace(temporary, path)
+        temporary = None
+        sync_directory(os.path.dirname(path))
+    finally:
+        if temporary and os.path.lexists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def mark_journal_verified(journal_path, journal):
+    """Persist verification success while the transaction's backups exist."""
+    updated = dict(journal)
+    updated["verified"] = True
+    replace_journal(journal_path, updated, journal)
+    return updated
+
+
 def _valid_sha(value):
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
@@ -373,6 +412,8 @@ def read_journal(path, family, out_path, config_path):
     if journal.get("family") != family or journal.get("outPath") != out_path \
             or journal.get("configPath") != config_path:
         raise RuntimeError("transaction journal %s belongs to another family" % path)
+    if "verified" in journal and not isinstance(journal["verified"], bool):
+        raise RuntimeError("transaction journal %s has an invalid verification flag" % path)
 
     allowed_dirs = {os.path.dirname(out_path), os.path.dirname(config_path)}
     staged = journal.get("staged")
@@ -422,29 +463,6 @@ def cleanup_staging(*paths):
             continue
         for name in names:
             if not name.startswith(prefix) or not name.endswith(".tmp"):
-                continue
-            candidate = os.path.join(directory, name)
-            if os.path.islink(candidate) or not os.path.isfile(candidate):
-                continue
-            try:
-                os.unlink(candidate)
-            except OSError:
-                pass
-
-
-def cleanup_orphan_backups(*paths):
-    """Remove crash-leftover backups that no live journal can reference."""
-    for path in paths:
-        if not path:
-            continue
-        directory = os.path.dirname(path)
-        pattern = re.compile(r"^\.%s\.[0-9a-f]{16}\.bak$" % re.escape(os.path.basename(path)))
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            continue
-        for name in names:
-            if not pattern.match(name):
                 continue
             candidate = os.path.join(directory, name)
             if os.path.islink(candidate) or not os.path.isfile(candidate):
@@ -598,17 +616,42 @@ def rollback_targets(journal):
 
 
 def recover_transaction(journal_path, family, out_path, config_path):
-    """Roll back an interrupted publication so both outputs stay in sync."""
+    """Finish or roll back an interrupted publication so both outputs stay in sync."""
     if not os.path.lexists(journal_path):
         return
     journal = read_journal(journal_path, family, out_path, config_path)
     targets = journal["targets"]
     states = {target["path"]: inspect_path(target["path"]) for target in targets}
+    both_published = all(state == "file" and digest == target["newSha256"]
+                         for target in targets for state, digest in [states[target["path"]]])
 
-    if all(state == "file" and digest == target["newSha256"]
-           for target in targets for state, digest in [states[target["path"]]]):
-        # Both outputs were already published; finish cleaning up the
+    if both_published and journal.get("verified") is True:
+        # Both outputs were published and verified; finish cleaning up the
         # transaction instead of rolling back completed work.
+        finish_transaction(journal_path, journal, out_path, config_path)
+        return
+
+    if both_published:
+        # The pair was replaced but the crash happened before fontconfig
+        # verification. Finish that verification while the old backups are
+        # still available, and only then commit the new pair.
+        try:
+            verify_published(family, out_path)
+        except Exception as error:
+            try:
+                rollback_targets(journal)
+            except RuntimeError as rollback_error:
+                raise RuntimeError("the interrupted update failed verification (%s) and rollback "
+                                   "failed: %s (transaction journal: %s)"
+                                   % (error, rollback_error, journal_path))
+            finish_transaction(journal_path, journal, out_path, config_path)
+            raise RuntimeError("the interrupted Font Mix update failed verification (%s); "
+                               "the previous pair was restored" % error)
+        try:
+            mark_journal_verified(journal_path, journal)
+        except Exception as error:
+            raise RuntimeError("could not persist the verified Font Mix update: %s "
+                               "(transaction journal: %s)" % (error, journal_path))
         finish_transaction(journal_path, journal, out_path, config_path)
         return
 
@@ -626,6 +669,28 @@ def rollback_published(journal_path, journal, out_path, config_path):
     except RuntimeError as error:
         raise RuntimeError("%s (transaction journal: %s)" % (error, journal_path))
     finish_transaction(journal_path, journal, out_path, config_path)
+
+
+def verify_published(family, out_path):
+    """Rebuild the cache and check that fontconfig reports spacing 100."""
+    returncode, _, errors = run_bounded(["fc-cache", "-f"], FC_CACHE_TIMEOUT,
+                                        FC_CACHE_OUTPUT_LIMIT, FC_CACHE_ERROR_LIMIT)
+    if returncode != 0:
+        raise RuntimeError("fc-cache failed: %s" % (error_text(errors) or "exit status %d" % returncode))
+    returncode, output, errors = run_bounded(["fc-list", "--format", "%{file}\t%{spacing}\n"],
+                                             FC_LIST_TIMEOUT, FC_LIST_OUTPUT_LIMIT, FC_LIST_ERROR_LIMIT)
+    if returncode != 0:
+        raise RuntimeError("fc-list failed: %s" % (error_text(errors) or "exit status %d" % returncode))
+    target = os.path.realpath(out_path)
+    spacing = None
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 2 and os.path.realpath(fields[0]) == target:
+            text = fields[1].strip()
+            spacing = int(text) if text else 0
+    if spacing != 100:
+        raise RuntimeError("fontconfig reports spacing %s for %s instead of 100" % (spacing, family))
+    return spacing
 
 
 def check_family_available(family, out_path, config_path):
@@ -651,31 +716,31 @@ def publish_transaction(journal_path, family, out_path, config_path, font_temp, 
     check_destination(out_path, family, True)
     check_destination(config_path, family, False)
     targets = []
+    for path, temporary in ((out_path, font_temp), (config_path, config_temp)):
+        existed = os.path.lexists(path)
+        old_sha = sha256_file(path) if existed else None
+        targets.append({
+            "path": path,
+            "backup": plan_backup(path) if existed else None,
+            "oldSha256": old_sha,
+            "newSha256": sha256_file(temporary),
+        })
+    journal = {
+        "version": 1,
+        "family": family,
+        "outPath": out_path,
+        "configPath": config_path,
+        "staged": [font_temp, config_temp],
+        "targets": targets,
+        "verified": False,
+    }
+    # The journal exists before any backup is created, so every backup is
+    # reachable from a transaction that records what its contents must be.
+    write_journal(journal_path, journal)
     try:
-        for path, temporary in ((out_path, font_temp), (config_path, config_temp)):
-            existed = os.path.lexists(path)
-            old_sha = sha256_file(path) if existed else None
-            backup = create_backup(path) if existed else None
-            targets.append({
-                "path": path,
-                "backup": backup,
-                "oldSha256": old_sha,
-                "newSha256": sha256_file(temporary),
-            })
-        journal = {
-            "version": 1,
-            "family": family,
-            "outPath": out_path,
-            "configPath": config_path,
-            "staged": [font_temp, config_temp],
-            "targets": targets,
-        }
-        write_journal(journal_path, journal)
-    except BaseException:
         for target in targets:
-            remove_backup(target)
-        raise
-    try:
+            if target["backup"]:
+                create_backup(target["path"], target["backup"], target["oldSha256"])
         check_destination(out_path, family, True)
         check_destination(config_path, family, False)
         os.replace(font_temp, out_path)
@@ -818,7 +883,6 @@ def mix(args):
     with publication_locks(fonts_dir, config_dir):
         cleanup_staging(out_path, config_path, journal_path)
         recover_transaction(journal_path, family, out_path, config_path)
-        cleanup_orphan_backups(out_path, config_path)
         check_family_available(family, out_path, config_path)
 
     # The wide cell is how far a full-width ideograph advances in the wide
@@ -987,7 +1051,6 @@ def mix(args):
             # checks or observe a half updated pair.
             cleanup_staging(out_path, config_path, journal_path)
             recover_transaction(journal_path, family, out_path, config_path)
-            cleanup_orphan_backups(out_path, config_path)
             check_family_available(family, out_path, config_path)
             font_temp = stage_file(out_path, 0o644, fb.save)
             config_temp = stage_file(config_path, 0o644, lambda handle: handle.write(config.encode("utf-8")))
@@ -998,28 +1061,7 @@ def mix(args):
             progress(80, "installing")
             progress(85, "installing")
             try:
-                returncode, _, errors = run_bounded(["fc-cache", "-f"], FC_CACHE_TIMEOUT,
-                                                    FC_CACHE_OUTPUT_LIMIT, FC_CACHE_ERROR_LIMIT)
-                if returncode != 0:
-                    raise RuntimeError("fc-cache failed: %s"
-                                       % (error_text(errors) or "exit status %d" % returncode))
-                progress(96, "verifying")
-
-                returncode, output, errors = run_bounded(
-                    ["fc-list", "--format", "%{file}\t%{spacing}\n"],
-                    FC_LIST_TIMEOUT, FC_LIST_OUTPUT_LIMIT, FC_LIST_ERROR_LIMIT)
-                if returncode != 0:
-                    raise RuntimeError("fc-list failed: %s"
-                                       % (error_text(errors) or "exit status %d" % returncode))
-                target = os.path.realpath(out_path)
-                spacing = None
-                for line in output.splitlines():
-                    fields = line.split("\t")
-                    if len(fields) >= 2 and os.path.realpath(fields[0]) == target:
-                        text = fields[1].strip()
-                        spacing = int(text) if text else 0
-                if spacing != 100:
-                    raise RuntimeError("fontconfig reports spacing %s for %s instead of 100" % (spacing, family))
+                spacing = verify_published(family, out_path)
             except BaseException as error:
                 try:
                     rollback_published(journal_path, journal, out_path, config_path)
@@ -1034,6 +1076,13 @@ def mix(args):
                 if isinstance(error, RuntimeError):
                     raise RuntimeError("%s; the new pair was rolled back" % error)
                 raise
+            progress(96, "verifying")
+            # Persist verification success before the backups go away, so a
+            # crash after this point is recovered as a completed transaction.
+            try:
+                journal = mark_journal_verified(journal_path, journal)
+            except Exception as error:
+                raise RuntimeError("could not persist the verified Font Mix update: %s" % error)
             commit_publication(journal_path, journal, out_path, config_path)
         progress(100, "verifying")
     finally:

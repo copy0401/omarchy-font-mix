@@ -519,6 +519,12 @@ private slots:
         QCOMPARE(inspected.value("space").toInt(), 500);
         QCOMPARE(inspected.value("families").toString(), QString("Font Mix Test Family"));
 
+        // A file that only looks like a crash-leftover backup is not deleted
+        // by name alone; cleanup only touches what a transaction can verify.
+        const QString strangerBackup =
+            dir.filePath("data/fonts/fontmix/.FontMixTestFamily-Regular.otf.0123456789abcdef.bak");
+        QVERIFY(write(strangerBackup, "not Font Mix's backup"));
+
         // Re-mixing the same family replaces only Font Mix's own output and
         // leaves no staging files behind.
         backend.mix();
@@ -534,6 +540,7 @@ private slots:
             QDir(dir.filePath("config/fontconfig/conf.d")).entryList(QDir::Files | QDir::Hidden);
         for (const QString &name : configEntries)
             QVERIFY2(!name.contains(".tmp"), qPrintable(name));
+        QVERIFY2(QFileInfo::exists(strangerBackup), qPrintable(strangerBackup));
 
         // Another family that would land on the same final path does not
         // replace the existing generated family.
@@ -984,6 +991,133 @@ mixer.recover_transaction(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
         QCOMPARE(bytes(fontBackup), oldFont);
         QCOMPARE(bytes(configBackup), oldRule);
         QVERIFY(QFileInfo::exists(journalPath));
+    }
+
+    void mixerRecoveryVerifiesBeforeCommitting() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("bin"));
+        const QString fontsDir = dir.filePath("fonts");
+        const QString configDir = dir.filePath("config");
+        QVERIFY(QDir().mkpath(fontsDir));
+        QVERIFY(QDir().mkpath(configDir));
+        const QString family = "Recovery Verify Family";
+        const QString outPath = fontsDir + "/RecoveryVerifyFamily-Regular.otf";
+        const QString configPath = configDir + "/99-fontmix-recoveryverifyfamily-regular.conf";
+        const QString journalPath = configDir + "/.fontmix-recoveryverifyfamily-regular.journal";
+        const QString mixerScript = QStringLiteral(FONTMIX_SOURCE_DIR "/src/mixer.py");
+        const char *script = R"PY(
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("fontmix_mixer", sys.argv[1])
+mixer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mixer)
+mixer.recover_transaction(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+)PY";
+        auto recover = [&]() {
+            QProcess python;
+            python.start(pythonInterpreter(), {"-c", script, mixerScript, journalPath, family, outPath, configPath});
+            if (!python.waitForStarted(5000))
+                return QString("python could not start");
+            if (!python.waitForFinished(30000))
+                return QString("python timed out");
+            if (python.exitStatus() != QProcess::NormalExit || python.exitCode() != 0)
+                return QString::fromUtf8(python.readAllStandardError()).trimmed();
+            return QString();
+        };
+        auto bytes = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        auto journalEntry = [](const QString &path, const QString &backup,
+                               const QByteArray &oldContents, const QByteArray &newContents) {
+            QJsonObject entry;
+            entry["path"] = path;
+            entry["backup"] = backup;
+            entry["oldSha256"] = QString::fromLatin1(QCryptographicHash::hash(
+                oldContents, QCryptographicHash::Sha256).toHex());
+            entry["newSha256"] = QString::fromLatin1(QCryptographicHash::hash(
+                newContents, QCryptographicHash::Sha256).toHex());
+            return entry;
+        };
+        const QByteArray oldFont("old font bytes");
+        const QByteArray newFont("new font bytes");
+        const QByteArray oldRule("<fontconfig>old rule</fontconfig>");
+        const QByteArray newRule("<fontconfig>new rule</fontconfig>");
+        const QString fontBackup = fontsDir + "/.font.0123456789abcdef.bak";
+        const QString configBackup = configDir + "/.rule.0123456789abcdef.bak";
+        auto writeState = [&](bool verified) {
+            QVERIFY(write(fontBackup, oldFont));
+            QVERIFY(write(configBackup, oldRule));
+            QVERIFY(write(outPath, newFont));
+            QVERIFY(write(configPath, newRule));
+            QJsonArray targets;
+            targets.append(journalEntry(outPath, fontBackup, oldFont, newFont));
+            targets.append(journalEntry(configPath, configBackup, oldRule, newRule));
+            QJsonObject journal;
+            journal["version"] = 1;
+            journal["family"] = family;
+            journal["outPath"] = outPath;
+            journal["configPath"] = configPath;
+            journal["staged"] = QJsonArray{};
+            journal["targets"] = targets;
+            journal["verified"] = verified;
+            QVERIFY(write(journalPath, QJsonDocument(journal).toJson()));
+        };
+
+        // A fake fontconfig answers the recovery-time verification.
+        const QString fakeDir = dir.filePath("bin");
+        QVERIFY(write(fakeDir + "/fc-cache", "#!/bin/sh\nexit 0\n"));
+        QFile::setPermissions(fakeDir + "/fc-cache", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QString fakeFcList = fakeDir + "/fc-list";
+        auto setSpacing = [&](const QString &spacing, bool fail = false) {
+            const QString body = fail ? QStringLiteral("#!/bin/sh\nexit 1\n")
+                : QStringLiteral("#!/bin/sh\nprintf '%1\\t%2\\n' '%3'\n").arg(outPath, spacing);
+            QVERIFY(write(fakeFcList, body.toUtf8()));
+            QFile::setPermissions(fakeFcList, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        };
+        TestEnvironment environment;
+        environment.set("PATH", (fakeDir + ":" + QString::fromLocal8Bit(qgetenv("PATH"))).toUtf8());
+
+        // An interrupted update is verified while its backups still exist, and
+        // only then committed.
+        writeState(false);
+        setSpacing("100");
+        QString problem = recover();
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QCOMPARE(bytes(outPath), newFont);
+        QCOMPARE(bytes(configPath), newRule);
+        QVERIFY(!QFileInfo::exists(fontBackup));
+        QVERIFY(!QFileInfo::exists(configBackup));
+        QVERIFY(!QFileInfo::exists(journalPath));
+
+        // If that verification fails, the old pair comes back from backups.
+        writeState(false);
+        setSpacing("90");
+        problem = recover();
+        QVERIFY2(problem.contains("failed verification"), qPrintable(problem));
+        QCOMPARE(bytes(outPath), oldFont);
+        QCOMPARE(bytes(configPath), oldRule);
+        QVERIFY(!QFileInfo::exists(fontBackup));
+        QVERIFY(!QFileInfo::exists(configBackup));
+        QVERIFY(!QFileInfo::exists(journalPath));
+
+        // A journal that already records verification success commits without
+        // asking fontconfig again.
+        writeState(true);
+        setSpacing(QString(), true);
+        problem = recover();
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QCOMPARE(bytes(outPath), newFont);
+        QCOMPARE(bytes(configPath), newRule);
+        QVERIFY(!QFileInfo::exists(journalPath));
+
+        // A changed backup is left alone even when the transaction commits.
+        writeState(true);
+        QVERIFY(write(fontBackup, "changed backup"));
+        problem = recover();
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QCOMPARE(bytes(fontBackup), QByteArray("changed backup"));
+        QVERIFY(!QFileInfo::exists(configBackup));
+        QVERIFY(!QFileInfo::exists(journalPath));
     }
 
     void mixerPublishesJournalAtomically() {

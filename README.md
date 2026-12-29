@@ -100,12 +100,15 @@ still work.
   dual-width font; the installed fontconfig configuration is what reports 100.
 
 The font and scan rule are published together as one transaction: both
-destination directories are locked, the previous pair is backed up, and an
-atomically published journal records the update. A failure while replacing
-either file rolls both back; a failure during `fc-cache` or spacing
-verification also rolls the new pair back. If the process is interrupted, the
+destination directories are locked, an atomically published journal records
+the update before any backup is created, and then the previous pair is backed
+up under the names that journal records. A failure while replacing either
+file rolls both back; a failure during `fc-cache` or spacing verification
+also rolls the new pair back. Verification success is persisted in the
+journal before the backups are removed. If the process is interrupted, the
 next run finishes or rolls back the recorded update after verifying the
-backups and current files, and leaves externally modified files intact.
+backups and current files, completes verification while those backups are
+still available, and leaves externally modified files and backups intact.
 
 To use the mixed family in a terminal or editor, select its family name, e.g.
 `Noto Sans CJK TC + JetBrainsMono Nerd Font Mix`. The family name is
@@ -161,9 +164,10 @@ catalog parsing and ordering, default picks, the mix payload, a full isolated
 mix with synthetic fonts (fontconfig spacing 100 and 2:1 advances verified),
 bounded helper output and deadlines, transactional publication, atomic
 journal writes, crash recovery with backup and destination verification,
-concurrent mixes, post-publication rollback, family-name validation, error
-reporting, theme and language following, catalog consistency, and the real
-window driven by keyboard and text input.
+verification persisted before commit, concurrent mixes, post-publication
+rollback, family-name validation, error reporting, theme and language
+following, catalog consistency, and the real window driven by keyboard and
+text input.
 
 ## Limits
 
