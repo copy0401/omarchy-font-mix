@@ -110,6 +110,7 @@ private:
     QString m_stage;
     QString m_error;
     QString m_previewFamily;
+    int m_previewFontId = -1;
     QString m_resultFamily;
     QString m_resultPath;
     int m_resultSpacing = -1;

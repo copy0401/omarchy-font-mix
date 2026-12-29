@@ -376,6 +376,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         placeholderText: qsTr("Family name")
                         text: backend.family
+                        maximumLength: 120
                         selectByMouse: true
                         onTextEdited: backend.family = text
                         Keys.onPressed: function (event) {

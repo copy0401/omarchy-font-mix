@@ -97,6 +97,8 @@ Backend::Backend(const QVector<FontFace> &catalog, QObject *parent) : QObject(pa
 Backend::~Backend() {
     m_mixTimer.stop();
     m_catalogTimer.stop();
+    if (m_previewFontId != -1)
+        QFontDatabase::removeApplicationFont(m_previewFontId);
     if (m_mixProcess.state() != QProcess::NotRunning) {
         m_mixProcess.disconnect(this);
         m_mixProcess.kill();
@@ -279,6 +281,11 @@ void Backend::mix() {
         setError("Choose a wide font and a narrow font first.");
         return;
     }
+    const QString family = m_family.trimmed();
+    if (family.isEmpty()) {
+        setError("Enter a family name first.");
+        return;
+    }
     if (m_mixScript.isEmpty()) {
         QFile script(":/mixer.py");
         if (!script.open(QIODevice::ReadOnly)) {
@@ -296,6 +303,10 @@ void Backend::mix() {
     m_progress = 0;
     m_stage = "drawing";
     m_previewFamily.clear();
+    if (m_previewFontId != -1) {
+        QFontDatabase::removeApplicationFont(m_previewFontId);
+        m_previewFontId = -1;
+    }
     m_resultFamily.clear();
     m_resultPath.clear();
     m_resultSpacing = -1;
@@ -308,8 +319,7 @@ void Backend::mix() {
     // The app stays up, windowless, until the font has finished installing.
     m_locker = std::make_unique<QEventLoopLocker>();
     m_mixTimer.start(ProcessLimits::mixerTimeoutMs);
-    m_mixProcess.start(pythonInterpreter(),
-                       {"-", QString::fromUtf8(payloadFor(*wide, *narrow, m_family))});
+    m_mixProcess.start(pythonInterpreter(), {"-", QString::fromUtf8(payloadFor(*wide, *narrow, family))});
 }
 
 void Backend::readMixErrors(bool flush) {
@@ -395,8 +405,8 @@ void Backend::handleMixFinished(int exitCode, QProcess::ExitStatus status) {
         const QString family = object.value("family").toString();
         const QString file = object.value("file").toString();
         const int spacing = object.value("spacing").toInt(-1);
-        if (parseError.error == QJsonParseError::NoError && document.isObject() && !family.isEmpty()
-            && !file.isEmpty()) {
+        if (parseError.error == QJsonParseError::NoError && document.isObject()
+            && object.value("ok").toBool() && !family.isEmpty() && !file.isEmpty()) {
             m_resultFamily = family;
             m_resultPath = file;
             m_resultSpacing = spacing;
@@ -405,14 +415,16 @@ void Backend::handleMixFinished(int exitCode, QProcess::ExitStatus status) {
             // Register the new font with Qt right away so the preview shows
             // the mixed face without waiting for a restart.
             m_previewFamily = family;
-            const int id = QFontDatabase::addApplicationFont(file);
-            if (id != -1) {
-                const QStringList families = QFontDatabase::applicationFontFamilies(id);
+            m_previewFontId = QFontDatabase::addApplicationFont(file);
+            if (m_previewFontId != -1) {
+                const QStringList families = QFontDatabase::applicationFontFamilies(m_previewFontId);
                 if (!families.isEmpty())
                     m_previewFamily = families.first();
             }
             emit resultChanged();
             success = spacing == 100;
+            if (!success)
+                setError(QString("fontconfig reported spacing %1 instead of 100.").arg(spacing));
         } else {
             setError("The mixer returned an unexpected result.");
         }

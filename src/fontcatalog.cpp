@@ -1,5 +1,8 @@
 #include "fontcatalog.h"
 
+#include "processlimits.h"
+
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QProcess>
 #include <QSet>
@@ -116,25 +119,60 @@ QVector<FontFace> parseFontList(const QString &output) {
 }
 
 QVector<FontFace> loadFontCatalog(QString *error) {
+    auto fail = [error](const QString &message) {
+        if (error)
+            *error = message;
+        return QVector<FontFace>{};
+    };
     QProcess process;
     process.start("fc-list", {"--format", fcListFormat()});
-    if (!process.waitForStarted(5000)) {
-        if (error)
-            *error = "fc-list could not be started (is fontconfig installed?)";
-        return {};
+    if (!process.waitForStarted(5000))
+        return fail("fc-list could not be started (is fontconfig installed?)");
+
+    QByteArray output;
+    QByteArray errors;
+    bool tooMuch = false;
+    QElapsedTimer timer;
+    timer.start();
+    auto drain = [&] {
+        const QByteArray chunk = process.readAllStandardOutput();
+        if (output.size() + chunk.size() > ProcessLimits::catalogOutput) {
+            output += chunk.left(ProcessLimits::catalogOutput - output.size());
+            tooMuch = true;
+        } else {
+            output += chunk;
+        }
+        const QByteArray errorChunk = process.readAllStandardError();
+        if (errors.size() < ProcessLimits::catalogError)
+            errors += errorChunk.left(ProcessLimits::catalogError - errors.size());
+    };
+    while (process.state() != QProcess::NotRunning) {
+        if (tooMuch)
+            break;
+        if (timer.elapsed() >= ProcessLimits::catalogTimeoutMs) {
+            process.kill();
+            process.waitForFinished(1000);
+            return fail(QString("fc-list did not finish within %1 seconds")
+                            .arg(ProcessLimits::catalogTimeoutMs / 1000));
+        }
+        process.waitForReadyRead(50);
+        drain();
     }
-    if (!process.waitForFinished(15000)) {
-        process.kill();
-        if (error)
-            *error = "fc-list did not finish";
-        return {};
+    drain();
+    if (tooMuch) {
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished(1000);
+        }
+        return fail("fc-list produced too much output");
     }
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        if (error)
-            *error = "fc-list failed: " + QString::fromUtf8(process.readAllStandardError()).trimmed();
-        return {};
+        const QString text = QString::fromUtf8(errors).trimmed();
+        if (text.isEmpty())
+            return fail(QString("fc-list exited with status %1").arg(process.exitCode()));
+        return fail("fc-list failed: " + text);
     }
-    return parseFontList(QString::fromUtf8(process.readAllStandardOutput()));
+    return parseFontList(QString::fromUtf8(output));
 }
 
 namespace {

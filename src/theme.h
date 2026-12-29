@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QColor>
 #include <QFileSystemWatcher>
 #include <QHash>
@@ -57,6 +58,8 @@ private:
     QString m_hyprctl;
     int m_radius = 0;
     bool m_roundingAgain = false;
+    bool m_roundingTooLarge = false;
+    QByteArray m_roundingOutput;
     QProcess m_roundingProcess;
     QTimer m_roundingTimeout;
     QLocalSocket m_events;

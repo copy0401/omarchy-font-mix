@@ -61,14 +61,42 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
     m_roundingTimeout.setInterval(500);
     connect(&m_roundingTimeout, &QTimer::timeout, &m_roundingProcess, &QProcess::kill);
     connect(&m_roundingProcess, &QProcess::errorOccurred, this, [this] { m_roundingTimeout.stop(); });
+    connect(&m_roundingProcess, &QProcess::readyReadStandardOutput, this, [this] {
+        const QByteArray chunk = m_roundingProcess.readAllStandardOutput();
+        if (m_roundingTooLarge)
+            return;
+        if (m_roundingOutput.size() + chunk.size() > 64 * 1024) {
+            m_roundingTooLarge = true;
+            m_roundingOutput.clear();
+            m_roundingProcess.kill();
+            return;
+        }
+        m_roundingOutput += chunk;
+    });
+    connect(&m_roundingProcess, &QProcess::readyReadStandardError, this, [this] {
+        m_roundingProcess.readAllStandardError();
+    });
     connect(&m_roundingProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         m_roundingTimeout.stop();
-        const auto value = QJsonDocument::fromJson(m_roundingProcess.readAllStandardOutput()).object().value("int");
-        if (code == 0 && status == QProcess::NormalExit && value.isDouble() && value.toInt(-1) >= 0
-            && value.toInt() != m_radius) {
-            m_radius = value.toInt();
-            emit changed();
+        const QByteArray rest = m_roundingProcess.readAllStandardOutput();
+        m_roundingProcess.readAllStandardError();
+        if (!m_roundingTooLarge) {
+            if (m_roundingOutput.size() + rest.size() > 64 * 1024) {
+                m_roundingTooLarge = true;
+                m_roundingOutput.clear();
+            } else {
+                m_roundingOutput += rest;
+            }
         }
+        if (!m_roundingTooLarge && code == 0 && status == QProcess::NormalExit) {
+            const auto value = QJsonDocument::fromJson(m_roundingOutput).object().value("int");
+            if (value.isDouble() && value.toInt(-1) >= 0 && value.toInt() != m_radius) {
+                m_radius = value.toInt();
+                emit changed();
+            }
+        }
+        m_roundingOutput.clear();
+        m_roundingTooLarge = false;
         if (m_roundingAgain) {
             m_roundingAgain = false;
             refreshRounding();
@@ -126,6 +154,8 @@ void Theme::refreshRounding() {
         m_roundingAgain = true;
         return;
     }
+    m_roundingOutput.clear();
+    m_roundingTooLarge = false;
     m_roundingProcess.start(m_hyprctl, {"-j", "getoption", "decoration:rounding"});
     m_roundingTimeout.start();
 }

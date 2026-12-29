@@ -99,12 +99,21 @@ still work.
   directly on the font file still reports 90, because the file itself is a
   dual-width font; the installed fontconfig configuration is what reports 100.
 
+The font and scan rule are published together as one transaction: both
+destination directories are locked, the previous pair is backed up, and an
+atomically published journal records the update. A failure while replacing
+either file rolls both back; a failure during `fc-cache` or spacing
+verification also rolls the new pair back. If the process is interrupted, the
+next run finishes or rolls back the recorded update after verifying the
+backups and current files, and leaves externally modified files intact.
+
 To use the mixed family in a terminal or editor, select its family name, e.g.
 `Noto Sans CJK TC + JetBrainsMono Nerd Font Mix`. The family name is
 auto-suggested from the picks until you edit it; re-mixing the same name
 replaces the earlier output inside Font Mix's own font directory. Font Mix
 refuses to overwrite a family that already exists elsewhere, so it cannot
-shadow an installed font.
+shadow an installed font. Family names may be up to 120 characters and cannot
+contain commas, control characters, or characters XML cannot represent.
 
 ## Command line
 
@@ -150,8 +159,11 @@ Installing puts `fontmix` in `~/.local/bin`, adds
 the scalable icon. The test suite covers
 catalog parsing and ordering, default picks, the mix payload, a full isolated
 mix with synthetic fonts (fontconfig spacing 100 and 2:1 advances verified),
-error reporting, theme and language following, catalog consistency, and the
-real window driven by keyboard and text input.
+bounded helper output and deadlines, transactional publication, atomic
+journal writes, crash recovery with backup and destination verification,
+concurrent mixes, post-publication rollback, family-name validation, error
+reporting, theme and language following, catalog consistency, and the real
+window driven by keyboard and text input.
 
 ## Limits
 

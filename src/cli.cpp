@@ -9,6 +9,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
 #include <QProcess>
 #include <QTextStream>
 #include <QTimer>
@@ -78,7 +79,18 @@ QJsonObject faceObject(const FontFace &face) {
 }
 
 int commandList(const QStringList &arguments) {
-    const bool json = arguments.contains("--json");
+    bool json = false;
+    for (int i = 2; i < arguments.size(); ++i) {
+        const QString &argument = arguments.at(i);
+        if (argument == "--json") {
+            json = true;
+        } else if (argument == "--help" || argument == "-h") {
+            printUsage();
+            return 0;
+        } else {
+            return fail("unknown option " + argument);
+        }
+    }
     QString error;
     const QVector<FontFace> faces = loadFontCatalog(&error);
     if (!error.isEmpty())
@@ -168,8 +180,7 @@ MixerRun runMixer(const QByteArray &script, const QByteArray &payload) {
                             .arg(ProcessLimits::mixerTimeoutMs / 60000);
         if (process.state() != QProcess::NotRunning)
             process.kill();
-        else
-            loop.quit();
+        loop.quit();
     });
 
     process.start(pythonInterpreter(), {"-", QString::fromUtf8(payload)});
@@ -270,7 +281,13 @@ int commandMix(const QStringList &arguments) {
         return 1;
     }
     const QByteArray output = run.out.trimmed();
-    const QJsonObject result = QJsonDocument::fromJson(output).object();
+    QJsonParseError parseError{};
+    const QJsonDocument document = QJsonDocument::fromJson(output, &parseError);
+    const QJsonObject result = document.object();
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()
+        || !result.value("ok").toBool() || result.value("family").toString().isEmpty()
+        || result.value("file").toString().isEmpty() || result.value("spacing").toInt(-1) != 100)
+        return fail("the mixer returned an unexpected result");
     if (json) {
         out() << output << "\n";
     } else {

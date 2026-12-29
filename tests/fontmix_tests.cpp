@@ -407,6 +407,13 @@ private slots:
         QCOMPARE(backend.family(), QString("My Own Mix"));
         QVERIFY(backend.canMix());
 
+        // A blank family name is reported instead of silently falling back to
+        // a different suggested name.
+        backend.setFamily("   ");
+        backend.mix();
+        QVERIFY(backend.error().contains("Enter a family name"));
+        QVERIFY(!backend.busy());
+
         // An empty catalog has nothing to mix.
         Backend empty(QVector<FontFace>{});
         QVERIFY(empty.fontsReady());
@@ -633,6 +640,20 @@ private slots:
         QVERIFY(backend.wideFonts().isEmpty());
     }
 
+    void cliCatalogIsBounded() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("bin"));
+        const QString fake = dir.filePath("bin/fc-list");
+        QVERIFY(write(fake, "#!/bin/sh\nhead -c 17000000 /dev/zero | tr '\\0' 'x'\n"));
+        QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        TestEnvironment environment;
+        environment.set("PATH", (dir.filePath("bin") + ":" + QString::fromLocal8Bit(qgetenv("PATH"))).toUtf8());
+        QString error;
+        const QVector<FontFace> faces = loadFontCatalog(&error);
+        QVERIFY(faces.isEmpty());
+        QVERIFY2(error.contains("too much output"), qPrintable(error));
+    }
+
     void cliMixUsesBoundedRunner() {
         QTemporaryDir dir;
         for (const char *sub : {"home", "data/fonts", "config", "cache"})
@@ -711,6 +732,18 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!backend.busy(), 30000);
             QVERIFY2(backend.error().contains("fc-cache produced too much output"),
                      qPrintable(backend.error()));
+        }
+        // The pair is rolled back when post-publication verification fails:
+        // a failed install never leaves a new font or scan rule behind.
+        QVERIFY(!QFileInfo::exists(dir.filePath("data/fonts/fontmix/BoundedCacheFamily-Regular.otf")));
+        QVERIFY(!QFileInfo::exists(configDir + "/99-fontmix-boundedcachefamily-regular.conf"));
+        for (const QString &folder : {dir.filePath("data/fonts/fontmix"), configDir}) {
+            const QStringList entries = QDir(folder).entryList(QDir::Files | QDir::Hidden);
+            for (const QString &name : entries) {
+                QVERIFY2(!name.endsWith(".tmp"), qPrintable(folder + "/" + name));
+                QVERIFY2(!name.endsWith(".bak"), qPrintable(folder + "/" + name));
+                QVERIFY2(!name.endsWith(".journal"), qPrintable(folder + "/" + name));
+            }
         }
     }
 
@@ -837,6 +870,197 @@ mixer.recover_transaction(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
         QVERIFY(!QFileInfo::exists(configPath));
         QVERIFY(!QFileInfo::exists(configStaged));
         QVERIFY(!QFileInfo::exists(journalPath));
+    }
+
+    void mixerRecoveryVerifiesBackupAndDestination() {
+        QTemporaryDir dir;
+        const QString fontsDir = dir.filePath("fonts");
+        const QString configDir = dir.filePath("config");
+        QVERIFY(QDir().mkpath(fontsDir));
+        QVERIFY(QDir().mkpath(configDir));
+        const QString family = "Recovery Test Family";
+        const QString outPath = fontsDir + "/RecoveryTestFamily-Regular.otf";
+        const QString configPath = configDir + "/99-fontmix-recoverytestfamily-regular.conf";
+        const QString journalPath = configDir + "/.fontmix-recoverytestfamily-regular.journal";
+        const QString mixerScript = QStringLiteral(FONTMIX_SOURCE_DIR "/src/mixer.py");
+        const char *script = R"PY(
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("fontmix_mixer", sys.argv[1])
+mixer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mixer)
+mixer.recover_transaction(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+)PY";
+        auto recover = [&]() {
+            QProcess python;
+            python.start(pythonInterpreter(), {"-c", script, mixerScript, journalPath, family, outPath, configPath});
+            if (!python.waitForStarted(5000))
+                return QString("python could not start");
+            if (!python.waitForFinished(30000))
+                return QString("python timed out");
+            if (python.exitStatus() != QProcess::NormalExit || python.exitCode() != 0)
+                return QString::fromUtf8(python.readAllStandardError()).trimmed();
+            return QString();
+        };
+        auto bytes = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        auto journalEntry = [](const QString &path, const QString &backup,
+                               const QByteArray &oldContents, const QByteArray &newContents) {
+            QJsonObject entry;
+            entry["path"] = path;
+            entry["backup"] = backup.isEmpty() ? QJsonValue() : QJsonValue(backup);
+            entry["oldSha256"] = backup.isEmpty() ? QJsonValue()
+                                                  : QJsonValue(QString::fromLatin1(QCryptographicHash::hash(
+                                                        oldContents, QCryptographicHash::Sha256).toHex()));
+            entry["newSha256"] = QString::fromLatin1(
+                QCryptographicHash::hash(newContents, QCryptographicHash::Sha256).toHex());
+            return entry;
+        };
+        const QByteArray oldFont("old font bytes");
+        const QByteArray newFont("new partial font bytes");
+        const QByteArray oldRule("<fontconfig>old rule</fontconfig>");
+        const QByteArray newRule("<fontconfig>new rule</fontconfig>");
+        const QByteArray stranger("someone else's new file");
+        const QString fontBackup = fontsDir + "/.font.0123456789abcdef.bak";
+        const QString configBackup = configDir + "/.rule.0123456789abcdef.bak";
+        const QString stagedRule = configDir + "/.staged.abcdef12.tmp";
+        auto writeJournal = [&]() {
+            QJsonArray staged;
+            staged.append(stagedRule);
+            QJsonArray targets;
+            targets.append(journalEntry(outPath, fontBackup, oldFont, newFont));
+            targets.append(journalEntry(configPath, configBackup, oldRule, newRule));
+            QJsonObject journal;
+            journal["version"] = 1;
+            journal["family"] = family;
+            journal["outPath"] = outPath;
+            journal["configPath"] = configPath;
+            journal["staged"] = staged;
+            journal["targets"] = targets;
+            return write(journalPath, QJsonDocument(journal).toJson());
+        };
+
+        // A tampered backup is reported and never restored over the partial
+        // update; nothing is changed until the backup matches again.
+        QVERIFY(write(fontBackup, oldFont));
+        QVERIFY(write(configBackup, oldRule));
+        QVERIFY(write(outPath, newFont));
+        QVERIFY(write(configPath, oldRule));
+        QVERIFY(write(stagedRule, newRule));
+        QVERIFY(writeJournal());
+        QVERIFY(write(fontBackup, "tampered backup"));
+        QString problem = recover();
+        QVERIFY2(problem.contains("does not match the recorded old file"), qPrintable(problem));
+        QCOMPARE(bytes(outPath), newFont);
+        QCOMPARE(bytes(configPath), oldRule);
+        QCOMPARE(bytes(fontBackup), QByteArray("tampered backup"));
+        QVERIFY(QFileInfo::exists(journalPath));
+        QVERIFY(QFileInfo::exists(configBackup));
+        QVERIFY(QFileInfo::exists(stagedRule));
+
+        QVERIFY(write(fontBackup, oldFont));
+        problem = recover();
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QCOMPARE(bytes(outPath), oldFont);
+        QCOMPARE(bytes(configPath), oldRule);
+        QVERIFY(!QFileInfo::exists(fontBackup));
+        QVERIFY(!QFileInfo::exists(configBackup));
+        QVERIFY(!QFileInfo::exists(stagedRule));
+        QVERIFY(!QFileInfo::exists(journalPath));
+
+        // An externally changed destination is also detected before any file
+        // is restored, so the other target is not rolled back either.
+        QVERIFY(write(fontBackup, oldFont));
+        QVERIFY(write(configBackup, oldRule));
+        QVERIFY(write(outPath, newFont));
+        QVERIFY(write(configPath, stranger));
+        QVERIFY(write(stagedRule, newRule));
+        QVERIFY(writeJournal());
+        problem = recover();
+        QVERIFY2(problem.contains("unexpected file"), qPrintable(problem));
+        QCOMPARE(bytes(outPath), newFont);
+        QCOMPARE(bytes(configPath), stranger);
+        QCOMPARE(bytes(fontBackup), oldFont);
+        QCOMPARE(bytes(configBackup), oldRule);
+        QVERIFY(QFileInfo::exists(journalPath));
+    }
+
+    void mixerPublishesJournalAtomically() {
+        QTemporaryDir dir;
+        const QString journalPath = dir.filePath("config/.fontmix-test.journal");
+        QVERIFY(QDir().mkpath(dir.filePath("config")));
+        const QString mixerScript = QStringLiteral(FONTMIX_SOURCE_DIR "/src/mixer.py");
+        const char *script = R"PY(
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("fontmix_mixer", sys.argv[1])
+mixer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mixer)
+path = sys.argv[2]
+directory = os.path.dirname(path)
+base = os.path.basename(path)
+mixer.write_journal(path, {"hello": "world"})
+with open(path, "rb") as handle:
+    assert json.loads(handle.read().decode("utf-8")) == {"hello": "world"}
+assert (os.stat(path).st_mode & 0o777) == 0o600
+temps = [n for n in os.listdir(directory) if n.startswith("." + base + ".fontmix-")]
+assert not temps, temps
+original = open(path, "rb").read()
+try:
+    mixer.write_journal(path, {"other": 1})
+except RuntimeError as error:
+    assert "already exists" in str(error), str(error)
+else:
+    raise SystemExit("existing journal was overwritten")
+assert open(path, "rb").read() == original
+temps = [n for n in os.listdir(directory) if n.startswith("." + base + ".fontmix-")]
+assert not temps, temps
+os.unlink(path)
+leftover = os.path.join(directory, "." + base + ".fontmix-deadbeef.tmp")
+with open(leftover, "wb") as handle:
+    handle.write(b'{"partial":')
+mixer.cleanup_staging(path)
+assert not os.path.exists(leftover)
+assert not os.path.exists(path)
+)PY";
+        QProcess python;
+        python.start(pythonInterpreter(), {"-c", script, mixerScript, journalPath});
+        QVERIFY(python.waitForStarted(5000));
+        QVERIFY(python.waitForFinished(30000));
+        QVERIFY2(python.exitStatus() == QProcess::NormalExit && python.exitCode() == 0,
+                 python.readAllStandardError().constData());
+    }
+
+    void mixerValidatesFamilyNamesAndXml() {
+        const QString mixerScript = QStringLiteral(FONTMIX_SOURCE_DIR "/src/mixer.py");
+        const char *script = R"PY(
+import importlib.util, sys
+from xml.dom.minidom import parseString
+spec = importlib.util.spec_from_file_location("fontmix_mixer", sys.argv[1])
+mixer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mixer)
+for bad in ("A,B", "A\nB", "A\x00B", "\uffff", "x" * 121):
+    try:
+        mixer.validate_family(bad)
+    except RuntimeError:
+        pass
+    else:
+        raise SystemExit("accepted invalid family: %r" % (bad,))
+for good in ("Plain Family", "A--B & <C> " + chr(34) + "D" + chr(34), "Font Mix — 日本語"):
+    mixer.validate_family(good)
+    document = parseString(mixer.config_xml(good))
+    text = document.documentElement.getElementsByTagName("string")[0].firstChild.data
+    assert text == good, (text, good)
+marker = mixer.config_marker("A--B")
+assert marker.count("--") == 2, marker
+assert "A- -B" in marker, marker
+)PY";
+        QProcess python;
+        python.start(pythonInterpreter(), {"-c", script, mixerScript});
+        QVERIFY(python.waitForStarted(5000));
+        QVERIFY(python.waitForFinished(30000));
+        QVERIFY2(python.exitStatus() == QProcess::NormalExit && python.exitCode() == 0,
+                 python.readAllStandardError().constData());
     }
 
     void concurrentMixesCoordinatePublication() {
