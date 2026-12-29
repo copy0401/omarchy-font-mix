@@ -18,15 +18,31 @@ Progress goes to stderr as ``PROGRESS <percent> <stage>`` lines, where stage is
 one of drawing, writing, installing, verifying. The final result is one JSON
 object on stdout. Errors are ``ERROR: <message>`` on stderr and exit status 1.
 """
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
+import selectors
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 STAGES = ("drawing", "writing", "installing", "verifying")
+
+# Inner fontconfig helpers are bounded here as well as in the outer process:
+# run_bounded reads no more than these limits and kills a helper that runs too
+# long.
+FC_LIST_TIMEOUT = 60
+FC_LIST_OUTPUT_LIMIT = 16 * 1024 * 1024
+FC_LIST_ERROR_LIMIT = 64 * 1024
+FC_CACHE_TIMEOUT = 240
+FC_CACHE_OUTPUT_LIMIT = 1024 * 1024
+FC_CACHE_ERROR_LIMIT = 256 * 1024
 
 
 def progress(percent, stage):
@@ -36,6 +52,11 @@ def progress(percent, stage):
 def fail(message):
     print("ERROR: " + str(message), file=sys.stderr, flush=True)
     return 1
+
+
+def error_text(text, limit=4000):
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 def default_fonts_dir():
@@ -94,7 +115,7 @@ def stage_file(path, mode, writer):
     """
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".%s." % os.path.basename(path), suffix=".tmp", dir=directory)
+    fd, temporary = tempfile.mkstemp(prefix=".%s.fontmix-" % os.path.basename(path), suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "wb") as handle:
             writer(handle)
@@ -120,6 +141,438 @@ def write_atomic(path, data):
                 os.unlink(temporary)
             except OSError:
                 pass
+
+
+def run_bounded(command, timeout, output_limit, error_limit):
+    """Run a helper with bounded stdout/stderr and a wall-clock deadline.
+
+    Returns (returncode, stdout, stderr). Output beyond the limits or a helper
+    that reaches the deadline is killed and reported as a RuntimeError.
+    """
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        raise RuntimeError("fontconfig's %s is required" % command[0])
+
+    selector = selectors.DefaultSelector()
+    streams = {}
+    timed_out = False
+    try:
+        for stream, name, limit in ((process.stdout, "output", output_limit),
+                                    (process.stderr, "error output", error_limit)):
+            fd = stream.fileno()
+            os.set_blocking(fd, False)
+            entry = [name, limit, bytearray()]
+            streams[fd] = entry
+            selector.register(fd, selectors.EVENT_READ, entry)
+
+        deadline = time.monotonic() + timeout
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            for key, _ in selector.select(remaining):
+                _, limit, data = key.data
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                if len(data) + len(chunk) > limit:
+                    raise RuntimeError("%s produced too much %s" % (command[0], key.data[0]))
+                data.extend(chunk)
+        if not timed_out:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        if timed_out:
+            raise RuntimeError("%s did not finish within %d seconds" % (command[0], timeout))
+        output = b"".join(bytes(entry[2]) for entry in streams.values() if entry[0] == "output")
+        errors = b"".join(bytes(entry[2]) for entry in streams.values() if entry[0] == "error output")
+        return process.returncode, output.decode("utf-8", "replace"), errors.decode("utf-8", "replace")
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sync_directory(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def publication_locks(fonts_dir, config_dir):
+    """Serialize publication into both destination directories.
+
+    Locking the directories themselves leaves no lock file in the user's font
+    or fontconfig directories. Locks are taken in a stable order so two runs
+    can never deadlock each other.
+    """
+    directories = []
+    for directory in (fonts_dir, config_dir):
+        os.makedirs(directory, exist_ok=True)
+        real = os.path.realpath(directory)
+        if real not in directories:
+            directories.append(real)
+    descriptors = []
+    try:
+        for directory in sorted(directories):
+            try:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            except OSError as error:
+                raise RuntimeError("cannot lock %s: %s" % (directory, error))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as error:
+                os.close(fd)
+                raise RuntimeError("cannot lock %s: %s" % (directory, error))
+            descriptors.append(fd)
+        yield
+    finally:
+        for fd in reversed(descriptors):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def create_backup(path):
+    """Hard-link an existing output to a fresh unpredictable sibling name."""
+    directory = os.path.dirname(path)
+    base = os.path.basename(path)
+    for _ in range(32):
+        candidate = os.path.join(directory, ".%s.%s.bak" % (base, secrets.token_hex(8)))
+        try:
+            os.link(path, candidate, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise RuntimeError("cannot back up %s: %s" % (path, error))
+        if os.path.islink(candidate) or not os.path.isfile(candidate):
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+            raise RuntimeError("refusing to back up non-regular file %s" % path)
+        return candidate
+    raise RuntimeError("could not create a backup for %s" % path)
+
+
+def write_journal(path, journal):
+    data = json.dumps(journal, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as error:
+        raise RuntimeError("cannot create transaction journal %s: %s" % (path, error))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    sync_directory(os.path.dirname(path))
+
+
+def _valid_sha(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def read_journal(path, family, out_path, config_path):
+    if os.path.islink(path):
+        raise RuntimeError("refusing to read symlinked transaction journal %s" % path)
+    if not os.path.isfile(path):
+        raise RuntimeError("transaction journal %s is not a regular file" % path)
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise RuntimeError("transaction journal %s is too large" % path)
+        journal = json.loads(raw.decode("utf-8"))
+    except RuntimeError:
+        raise
+    except Exception as error:
+        raise RuntimeError("cannot read transaction journal %s: %s" % (path, error))
+
+    if not isinstance(journal, dict) or journal.get("version") != 1:
+        raise RuntimeError("unsupported transaction journal %s" % path)
+    if journal.get("family") != family or journal.get("outPath") != out_path \
+            or journal.get("configPath") != config_path:
+        raise RuntimeError("transaction journal %s belongs to another family" % path)
+
+    allowed_dirs = {os.path.dirname(out_path), os.path.dirname(config_path)}
+    staged = journal.get("staged")
+    if not isinstance(staged, list) or not all(
+            isinstance(item, str) and os.path.dirname(item) in allowed_dirs
+            and os.path.basename(item).startswith(".") and item.endswith(".tmp")
+            for item in staged):
+        raise RuntimeError("transaction journal %s has an invalid staging list" % path)
+
+    targets = journal.get("targets")
+    if not isinstance(targets, list) or len(targets) != 2:
+        raise RuntimeError("transaction journal %s has an invalid target list" % path)
+    seen = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            raise RuntimeError("transaction journal %s has an invalid target" % path)
+        target_path = target.get("path")
+        if target_path not in (out_path, config_path) or target_path in seen:
+            raise RuntimeError("transaction journal %s names an unexpected target" % path)
+        seen.add(target_path)
+        if not _valid_sha(target.get("newSha256")):
+            raise RuntimeError("transaction journal %s has an invalid new checksum" % path)
+        backup = target.get("backup")
+        old_sha = target.get("oldSha256")
+        if backup is None:
+            if old_sha is not None:
+                raise RuntimeError("transaction journal %s has an unexpected old checksum" % path)
+        else:
+            if not isinstance(backup, str) or os.path.dirname(backup) != os.path.dirname(target_path) \
+                    or not os.path.basename(backup).startswith(".") or not backup.endswith(".bak"):
+                raise RuntimeError("transaction journal %s has an invalid backup path" % path)
+            if not _valid_sha(old_sha):
+                raise RuntimeError("transaction journal %s has an invalid old checksum" % path)
+    return journal
+
+
+def cleanup_staging(out_path, config_path):
+    """Remove staging files left behind by a crashed earlier run."""
+    for path in (out_path, config_path):
+        directory = os.path.dirname(path)
+        prefix = "." + os.path.basename(path) + ".fontmix-"
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if not name.startswith(prefix) or not name.endswith(".tmp"):
+                continue
+            candidate = os.path.join(directory, name)
+            if os.path.islink(candidate) or not os.path.isfile(candidate):
+                continue
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+
+
+def recover_transaction(journal_path, family, out_path, config_path):
+    """Roll back an interrupted publication so both outputs stay in sync."""
+    if not os.path.lexists(journal_path):
+        return
+    journal = read_journal(journal_path, family, out_path, config_path)
+
+    def matches_current(path, digest):
+        return os.path.isfile(path) and not os.path.islink(path) and sha256_file(path) == digest
+
+    if all(matches_current(target["path"], target["newSha256"]) for target in journal["targets"]):
+        # Both outputs were already published; finish cleaning up the
+        # transaction instead of rolling back completed work.
+        for staged in journal["staged"]:
+            if os.path.lexists(staged) and os.path.isfile(staged) and not os.path.islink(staged):
+                try:
+                    os.unlink(staged)
+                except OSError:
+                    pass
+        for target in journal["targets"]:
+            backup = target["backup"]
+            if backup and os.path.lexists(backup):
+                try:
+                    os.unlink(backup)
+                except OSError as error:
+                    raise RuntimeError("cannot remove backup %s: %s" % (backup, error))
+        try:
+            os.unlink(journal_path)
+        except OSError as error:
+            raise RuntimeError("cannot remove transaction journal %s: %s" % (journal_path, error))
+        for directory in {os.path.dirname(out_path), os.path.dirname(config_path)}:
+            sync_directory(directory)
+        return
+
+    problems = []
+    for target in journal["targets"]:
+        path = target["path"]
+        backup = target["backup"]
+        old_sha = target["oldSha256"]
+        new_sha = target["newSha256"]
+        if backup is not None:
+            if os.path.lexists(backup):
+                if os.path.islink(backup) or not os.path.isfile(backup):
+                    problems.append("backup %s is not a regular file" % backup)
+                    continue
+                try:
+                    os.replace(backup, path)
+                except OSError as error:
+                    problems.append("cannot restore %s: %s" % (path, error))
+            elif os.path.isfile(path) and not os.path.islink(path) and sha256_file(path) == old_sha:
+                # An earlier recovery already restored this destination.
+                continue
+            else:
+                problems.append("backup %s is missing" % backup)
+        elif os.path.lexists(path):
+            if os.path.islink(path) or not os.path.isfile(path):
+                problems.append("unexpected non-regular file at %s" % path)
+            elif sha256_file(path) == new_sha:
+                try:
+                    os.unlink(path)
+                except OSError as error:
+                    problems.append("cannot remove partial output %s: %s" % (path, error))
+            else:
+                problems.append("unexpected file at %s" % path)
+    if problems:
+        raise RuntimeError("cannot recover the interrupted Font Mix update: %s" % "; ".join(problems))
+
+    for staged in journal["staged"]:
+        try:
+            if os.path.lexists(staged):
+                os.unlink(staged)
+        except OSError as error:
+            raise RuntimeError("cannot remove staged file %s: %s" % (staged, error))
+    for target in journal["targets"]:
+        backup = target["backup"]
+        if backup and os.path.lexists(backup):
+            try:
+                os.unlink(backup)
+            except OSError as error:
+                raise RuntimeError("cannot remove backup %s: %s" % (backup, error))
+    try:
+        os.unlink(journal_path)
+    except OSError as error:
+        raise RuntimeError("cannot remove transaction journal %s: %s" % (journal_path, error))
+    for directory in {os.path.dirname(out_path), os.path.dirname(config_path)}:
+        sync_directory(directory)
+
+
+def check_family_available(family, out_path, config_path):
+    check_destination(out_path, family, True)
+    check_destination(config_path, family, False)
+    target_path = os.path.realpath(out_path)
+    fonts_dir = os.path.dirname(target_path)
+    staging_prefix = "." + os.path.basename(target_path) + "."
+    returncode, output, _ = run_bounded(["fc-list", "--format", "%{family}\t%{file}\n"],
+                                        FC_LIST_TIMEOUT, FC_LIST_OUTPUT_LIMIT, FC_LIST_ERROR_LIMIT)
+    if returncode == 0:
+        for line in output.splitlines():
+            fields = line.split("\t")
+            if len(fields) < 2:
+                continue
+            names = [n.strip() for n in fields[0].split(",")]
+            if family in names and os.path.realpath(fields[1]) != target_path:
+                listed_path = os.path.realpath(fields[1])
+                # A staged sibling font may already be visible to fc-list; it
+                # will either become this family's output or be removed.
+                if os.path.dirname(listed_path) == fonts_dir \
+                        and os.path.basename(listed_path).startswith(staging_prefix) \
+                        and listed_path.endswith(".tmp"):
+                    continue
+                raise RuntimeError('the family name "%s" is already used by %s; choose another name'
+                                   % (family, fields[1]))
+
+
+def publish_transaction(journal_path, family, out_path, config_path, font_temp, config_temp):
+    """Publish both staged outputs under a journal, or restore the old pair."""
+    check_destination(out_path, family, True)
+    check_destination(config_path, family, False)
+    targets = []
+    try:
+        for path, temporary in ((out_path, font_temp), (config_path, config_temp)):
+            existed = os.path.lexists(path)
+            old_sha = sha256_file(path) if existed else None
+            backup = create_backup(path) if existed else None
+            targets.append({
+                "path": path,
+                "backup": backup,
+                "oldSha256": old_sha,
+                "newSha256": sha256_file(temporary),
+            })
+        journal = {
+            "version": 1,
+            "family": family,
+            "outPath": out_path,
+            "configPath": config_path,
+            "staged": [font_temp, config_temp],
+            "targets": targets,
+        }
+        write_journal(journal_path, journal)
+    except BaseException:
+        for target in targets:
+            backup = target["backup"]
+            if backup and os.path.lexists(backup):
+                try:
+                    os.unlink(backup)
+                except OSError:
+                    pass
+        raise
+    try:
+        check_destination(out_path, family, True)
+        check_destination(config_path, family, False)
+        os.replace(font_temp, out_path)
+        sync_directory(os.path.dirname(out_path))
+        os.replace(config_temp, config_path)
+        sync_directory(os.path.dirname(config_path))
+    except BaseException as error:
+        try:
+            recover_transaction(journal_path, family, out_path, config_path)
+        except Exception as recovery_error:
+            raise RuntimeError("publication failed (%s) and recovery failed: %s" % (error, recovery_error))
+        if isinstance(error, RuntimeError):
+            raise
+        raise RuntimeError("publication failed: %s" % error)
+    for target in targets:
+        backup = target["backup"]
+        if backup:
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
+    for directory in {os.path.dirname(out_path), os.path.dirname(config_path)}:
+        sync_directory(directory)
+    try:
+        os.unlink(journal_path)
+    except OSError as error:
+        try:
+            recover_transaction(journal_path, family, out_path, config_path)
+        except Exception as recovery_error:
+            raise RuntimeError("cannot commit publication (%s) and recovery failed: %s"
+                               % (error, recovery_error))
+        raise RuntimeError("cannot commit publication: %s" % error)
+    sync_directory(os.path.dirname(config_path))
 
 
 def is_fontmix_font(path, family):
@@ -315,30 +768,13 @@ def mix(args):
     config_dir = os.path.abspath(os.path.expanduser(config_dir))
     out_path = os.path.join(fonts_dir, ps_name + ".otf")
     config_path = os.path.join(config_dir, "99-fontmix-%s.conf" % ps_name.lower())
+    journal_path = os.path.join(config_dir, ".fontmix-%s.journal" % ps_name.lower())
 
-    # Check the final files themselves before drawing or replacing anything:
-    # only files Font Mix generated for this exact family may be replaced.
-    check_destination(out_path, family, True)
-    check_destination(config_path, family, False)
-
-    # Refuse to shadow a family the user already has, even another generated
-    # family in the same directory; only replacing this family's own output
-    # file is allowed.
-    target_path = os.path.realpath(out_path)
-    try:
-        listed = subprocess.run(["fc-list", "--format", "%{family}\t%{file}\n"],
-                                capture_output=True, text=True, timeout=60)
-    except FileNotFoundError:
-        raise RuntimeError("fontconfig's fc-list is required")
-    if listed.returncode == 0:
-        for line in listed.stdout.splitlines():
-            fields = line.split("\t")
-            if len(fields) < 2:
-                continue
-            names = [n.strip() for n in fields[0].split(",")]
-            if family in names and os.path.realpath(fields[1]) != target_path:
-                raise RuntimeError('the family name "%s" is already used by %s; choose another name'
-                                   % (family, fields[1]))
+    # Finish any publication an earlier run could not complete, then check the
+    # final files themselves and family names before drawing anything.
+    with publication_locks(fonts_dir, config_dir):
+        recover_transaction(journal_path, family, out_path, config_path)
+    check_family_available(family, out_path, config_path)
 
     panose = Panose()
     panose.bFamilyType = 2
@@ -422,16 +858,18 @@ def mix(args):
     font_temp = None
     config_temp = None
     try:
-        font_temp = stage_file(out_path, 0o644, fb.save)
-        config_temp = stage_file(config_path, 0o644, lambda handle: handle.write(config.encode("utf-8")))
-        # Re-check right before the renames so a file created while the glyphs
-        # were being drawn is not clobbered.
-        check_destination(out_path, family, True)
-        check_destination(config_path, family, False)
-        os.replace(font_temp, out_path)
-        font_temp = None
-        os.replace(config_temp, config_path)
-        config_temp = None
+        with publication_locks(fonts_dir, config_dir):
+            # Recover, re-check, stage and publish while both directories are
+            # locked, so a concurrent run cannot pass the same checks or
+            # observe a half updated pair.
+            cleanup_staging(out_path, config_path)
+            recover_transaction(journal_path, family, out_path, config_path)
+            check_family_available(family, out_path, config_path)
+            font_temp = stage_file(out_path, 0o644, fb.save)
+            config_temp = stage_file(config_path, 0o644, lambda handle: handle.write(config.encode("utf-8")))
+            publish_transaction(journal_path, family, out_path, config_path, font_temp, config_temp)
+            font_temp = None
+            config_temp = None
     finally:
         for leftover in (font_temp, config_temp):
             if leftover and os.path.exists(leftover):
@@ -442,24 +880,19 @@ def mix(args):
     progress(80, "installing")
     progress(85, "installing")
 
-    try:
-        cached = subprocess.run(["fc-cache", "-f"], capture_output=True, text=True, timeout=240)
-    except FileNotFoundError:
-        raise RuntimeError("fontconfig's fc-cache is required")
-    if cached.returncode != 0:
-        raise RuntimeError("fc-cache failed: %s" % (cached.stderr.strip() or "exit status %d" % cached.returncode))
+    returncode, _, errors = run_bounded(["fc-cache", "-f"], FC_CACHE_TIMEOUT,
+                                        FC_CACHE_OUTPUT_LIMIT, FC_CACHE_ERROR_LIMIT)
+    if returncode != 0:
+        raise RuntimeError("fc-cache failed: %s" % (error_text(errors) or "exit status %d" % returncode))
     progress(96, "verifying")
 
-    try:
-        listing = subprocess.run(["fc-list", "--format", "%{file}\t%{spacing}\n"],
-                                 capture_output=True, text=True, timeout=60)
-    except FileNotFoundError:
-        raise RuntimeError("fontconfig's fc-list is required")
-    if listing.returncode != 0:
-        raise RuntimeError("fc-list failed: %s" % listing.stderr.strip())
+    returncode, output, errors = run_bounded(["fc-list", "--format", "%{file}\t%{spacing}\n"],
+                                             FC_LIST_TIMEOUT, FC_LIST_OUTPUT_LIMIT, FC_LIST_ERROR_LIMIT)
+    if returncode != 0:
+        raise RuntimeError("fc-list failed: %s" % error_text(errors))
     target = os.path.realpath(out_path)
     spacing = None
-    for line in listing.stdout.splitlines():
+    for line in output.splitlines():
         fields = line.split("\t")
         if len(fields) >= 2 and os.path.realpath(fields[0]) == target:
             text = fields[1].strip()

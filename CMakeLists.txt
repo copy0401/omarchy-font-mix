@@ -28,6 +28,7 @@ target_link_libraries(fontmix PRIVATE fontmix_core)
 enable_testing()
 add_executable(fontmix_tests tests/fontmix_tests.cpp src/resources.qrc)
 target_link_libraries(fontmix_tests PRIVATE fontmix_core Qt6::Test)
+target_compile_definitions(fontmix_tests PRIVATE FONTMIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME fontmix_tests COMMAND fontmix_tests)
 set_tests_properties(fontmix_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 

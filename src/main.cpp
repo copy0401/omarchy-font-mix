@@ -30,13 +30,13 @@ int main(int argc, char *argv[]) {
     if (cliCommand()) {
         QCoreApplication app(argc, argv);
         app.setApplicationName("fontmix");
-        app.setApplicationVersion("0.2.1");
+        app.setApplicationVersion("0.2.2");
         return runCli(app.arguments());
     }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("fontmix");
-    app.setApplicationVersion("0.2.1");
+    app.setApplicationVersion("0.2.2");
 
     // Matches the window to copy0401.font-mix.desktop, so the compositor
     // (Wayland app_id) and the launcher pick up the installed icon. The
