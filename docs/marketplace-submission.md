@@ -4,11 +4,11 @@ https://github.com/copy0401/omarchy-font-mix
 
 ### Category
 
-System
+Appearance
 
 ### Tags
 
-System
+system
 
 ### Suggest a missing tag
 

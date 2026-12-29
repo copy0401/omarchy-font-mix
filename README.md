@@ -43,9 +43,9 @@ omarchy plugin remove copy0401.font-mix --yes
 xargs rm < build/install_manifest.txt
 ```
 
-If the app was installed from a package instead, remove it with
-`sudo pacman -R fontmix`. Removing the app does not delete mixed fonts you
-created: those live in `~/.local/share/fonts/fontmix/`, with scan rules in
+If the app was installed from a package instead, remove it with your package
+manager. Removing the app does not delete mixed fonts you created: those live
+in `~/.local/share/fonts/fontmix/`, with scan rules in
 `~/.config/fontconfig/conf.d/99-fontmix-*.conf`; delete them by hand and run
 `fc-cache -f` if you want them gone.
 

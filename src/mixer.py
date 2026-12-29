@@ -110,7 +110,7 @@ def mix(args):
         from fontTools.pens.t2CharStringPen import T2CharStringPen
         from fontTools.pens.transformPen import TransformPen
     except ImportError:
-        raise RuntimeError("Font Mix needs python-fonttools (Arch: sudo pacman -S python-fonttools)")
+        raise RuntimeError("Font Mix needs python-fonttools; install it with your package manager")
 
     wide_info = args.get("wide") or {}
     narrow_info = args.get("narrow") or {}
