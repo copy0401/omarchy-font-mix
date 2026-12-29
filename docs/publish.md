@@ -24,7 +24,7 @@ Font Mix 走的是 Omarchy 社群外掛商店
   "schemaVersion": 1,
   "id": "copy0401.font-mix",
   "name": "Font Mix",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "copy0401",
   "license": "MIT",
   "description": "Quickly create custom fonts that meet the appearance requirements of the Omarchy Linux",

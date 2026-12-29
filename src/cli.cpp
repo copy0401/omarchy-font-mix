@@ -1,14 +1,17 @@
 #include "cli.h"
 
 #include "fontcatalog.h"
+#include "processlimits.h"
 
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QTextStream>
+#include <QTimer>
 
 namespace {
 
@@ -100,6 +103,94 @@ int commandList(const QStringList &arguments) {
     return 0;
 }
 
+struct MixerRun {
+    QByteArray out;
+    QByteArray err;
+    QString error;
+    QProcess::ExitStatus exitStatus = QProcess::CrashExit;
+    int exitCode = -1;
+};
+
+// Runs the mixer with bounded output and a deadline. The window has the same
+// limits for its background helpers (see processlimits.h).
+MixerRun runMixer(const QByteArray &script, const QByteArray &payload) {
+    MixerRun run;
+    QProcess process;
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    bool completed = false;
+
+    auto append = [&run](QByteArray &target, const QByteArray &chunk, qsizetype limit, const char *message) {
+        if (!run.error.isEmpty())
+            return false;
+        if (target.size() + chunk.size() > limit) {
+            run.error = QString::fromLatin1(message);
+            return false;
+        }
+        target += chunk;
+        return true;
+    };
+    QObject::connect(&process, &QProcess::readyReadStandardOutput, &loop, [&] {
+        if (!append(run.out, process.readAllStandardOutput(), ProcessLimits::mixerOutput,
+                    "the mixer produced too much output") && process.state() != QProcess::NotRunning)
+            process.kill();
+    });
+    QObject::connect(&process, &QProcess::readyReadStandardError, &loop, [&] {
+        if (!append(run.err, process.readAllStandardError(), ProcessLimits::mixerError,
+                    "the mixer produced too much error output") && process.state() != QProcess::NotRunning)
+            process.kill();
+    });
+    QObject::connect(&process, &QProcess::finished, &loop,
+                     [&](int exitCode, QProcess::ExitStatus status) {
+                         completed = true;
+                         run.exitCode = exitCode;
+                         run.exitStatus = status;
+                         if (run.error.isEmpty()) {
+                             append(run.out, process.readAllStandardOutput(), ProcessLimits::mixerOutput,
+                                    "the mixer produced too much output");
+                             append(run.err, process.readAllStandardError(), ProcessLimits::mixerError,
+                                    "the mixer produced too much error output");
+                         }
+                         loop.quit();
+                     });
+    QObject::connect(&process, &QProcess::errorOccurred, &loop, [&](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        completed = true;
+        if (run.error.isEmpty())
+            run.error = "could not start " + pythonInterpreter();
+        loop.quit();
+    });
+    QObject::connect(&deadline, &QTimer::timeout, &loop, [&] {
+        if (run.error.isEmpty())
+            run.error = QString("the mixer did not finish within %1 minutes")
+                            .arg(ProcessLimits::mixerTimeoutMs / 60000);
+        if (process.state() != QProcess::NotRunning)
+            process.kill();
+        else
+            loop.quit();
+    });
+
+    process.start(pythonInterpreter(), {"-", QString::fromUtf8(payload)});
+    if (!process.waitForStarted(5000)) {
+        if (run.error.isEmpty())
+            run.error = "could not start " + pythonInterpreter();
+        return run;
+    }
+    process.write(script);
+    process.closeWriteChannel();
+    deadline.start(ProcessLimits::mixerTimeoutMs);
+    if (!completed)
+        loop.exec();
+    deadline.stop();
+    if (process.state() != QProcess::NotRunning) {
+        process.kill();
+        process.waitForFinished(2000);
+    }
+    return run;
+}
+
 int commandMix(const QStringList &arguments) {
     QString wideFamily, wideStyle, narrowFamily, narrowStyle, name, outDir;
     bool json = false;
@@ -166,23 +257,19 @@ int commandMix(const QStringList &arguments) {
     if (!outDir.isEmpty())
         root.insert("fontsDir", outDir);
 
-    QProcess process;
-    process.start(pythonInterpreter(), {"-", QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact))});
-    if (!process.waitForStarted(5000))
-        return fail("could not start " + pythonInterpreter());
-    process.write(script.readAll());
-    process.closeWriteChannel();
-    process.waitForFinished(-1);
+    const MixerRun run = runMixer(script.readAll(), QJsonDocument(root).toJson(QJsonDocument::Compact));
+    if (!run.error.isEmpty())
+        return fail(run.error);
 
-    const QStringList errorLines = QString::fromUtf8(process.readAllStandardError()).split('\n', Qt::SkipEmptyParts);
+    const QStringList errorLines = QString::fromUtf8(run.err).split('\n', Qt::SkipEmptyParts);
     for (const QString &line : errorLines)
         if (!line.startsWith("PROGRESS "))
             err() << line << "\n";
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+    if (run.exitStatus != QProcess::NormalExit || run.exitCode != 0) {
         err().flush();
         return 1;
     }
-    const QByteArray output = process.readAllStandardOutput().trimmed();
+    const QByteArray output = run.out.trimmed();
     const QJsonObject result = QJsonDocument::fromJson(output).object();
     if (json) {
         out() << output << "\n";

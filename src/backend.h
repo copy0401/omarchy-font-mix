@@ -5,6 +5,7 @@
 #include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
 #include <QVector>
 
@@ -87,9 +88,11 @@ private:
     const FontFace *findFace(const QVector<FontFace> &faces, const QString &key) const;
     void refreshDefaultFamily();
     void setError(const QString &error);
+    void failCatalog(const QString &message);
     void readMixErrors(bool flush);
     void handleMixFinished(int exitCode, QProcess::ExitStatus status);
     void handleMixError(QProcess::ProcessError error);
+    void abortMix(const QString &message);
     void finishMix(bool success);
 
     QVector<FontFace> m_wideFaces;
@@ -112,11 +115,15 @@ private:
     int m_resultSpacing = -1;
 
     QProcess m_catalogProcess;
+    QTimer m_catalogTimer;
     QByteArray m_catalogOutput;
+    QByteArray m_catalogErrorOutput;
     QProcess m_mixProcess;
+    QTimer m_mixTimer;
     QByteArray m_mixScript;
     QByteArray m_mixOutput;
     QByteArray m_mixErrorBuffer;
+    qsizetype m_mixErrorBytes = 0;
     QStringList m_mixErrorLines;
     std::unique_ptr<QEventLoopLocker> m_locker;
 };

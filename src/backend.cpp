@@ -1,5 +1,7 @@
 #include "backend.h"
 
+#include "processlimits.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFontDatabase>
@@ -27,16 +29,46 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     setupMixer();
 
     // fc-list runs asynchronously; the window comes up straight away and the
-    // lists fill in when fontconfig answers.
+    // lists fill in when fontconfig answers. Its output and runtime are capped
+    // so a misbehaving helper cannot exhaust memory or hang the window.
+    m_catalogTimer.setSingleShot(true);
+    connect(&m_catalogTimer, &QTimer::timeout, this, [this] {
+        if (!m_fontsReady)
+            failCatalog(QString("fc-list did not finish within %1 seconds")
+                            .arg(ProcessLimits::catalogTimeoutMs / 1000));
+    });
     connect(&m_catalogProcess, &QProcess::readyReadStandardOutput, this, [this] {
-        m_catalogOutput += m_catalogProcess.readAllStandardOutput();
+        const QByteArray chunk = m_catalogProcess.readAllStandardOutput();
+        if (m_fontsReady)
+            return;
+        if (m_catalogOutput.size() + chunk.size() > ProcessLimits::catalogOutput) {
+            failCatalog("fc-list produced too much output");
+            return;
+        }
+        m_catalogOutput += chunk;
+    });
+    connect(&m_catalogProcess, &QProcess::readyReadStandardError, this, [this] {
+        const QByteArray chunk = m_catalogProcess.readAllStandardError();
+        if (m_catalogErrorOutput.size() < ProcessLimits::catalogError)
+            m_catalogErrorOutput += chunk.left(ProcessLimits::catalogError - m_catalogErrorOutput.size());
     });
     connect(&m_catalogProcess, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
-        m_catalogOutput += m_catalogProcess.readAllStandardOutput();
+        m_catalogTimer.stop();
+        const QByteArray rest = m_catalogProcess.readAllStandardOutput();
+        const QByteArray restError = m_catalogProcess.readAllStandardError();
+        if (m_fontsReady)
+            return;
+        if (m_catalogOutput.size() + rest.size() > ProcessLimits::catalogOutput) {
+            failCatalog("fc-list produced too much output");
+            return;
+        }
+        m_catalogOutput += rest;
+        if (m_catalogErrorOutput.size() < ProcessLimits::catalogError)
+            m_catalogErrorOutput += restError.left(ProcessLimits::catalogError - m_catalogErrorOutput.size());
         if (status == QProcess::NormalExit && exitCode == 0) {
             setCatalog(parseFontList(QString::fromUtf8(m_catalogOutput)));
         } else {
-            m_catalogError = QString::fromUtf8(m_catalogProcess.readAllStandardError()).trimmed();
+            m_catalogError = QString::fromUtf8(m_catalogErrorOutput).trimmed();
             if (m_catalogError.isEmpty())
                 m_catalogError = QString("fc-list exited with status %1").arg(exitCode);
             emit catalogErrorChanged();
@@ -47,11 +79,13 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     connect(&m_catalogProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart || m_fontsReady)
             return;
+        m_catalogTimer.stop();
         m_catalogError = "fc-list could not be started (is fontconfig installed?)";
         emit catalogErrorChanged();
         m_fontsReady = true;
         emit fontsChanged();
     });
+    m_catalogTimer.start(ProcessLimits::catalogTimeoutMs);
     m_catalogProcess.start("fc-list", {"--format", fcListFormat()});
 }
 
@@ -61,6 +95,8 @@ Backend::Backend(const QVector<FontFace> &catalog, QObject *parent) : QObject(pa
 }
 
 Backend::~Backend() {
+    m_mixTimer.stop();
+    m_catalogTimer.stop();
     if (m_mixProcess.state() != QProcess::NotRunning) {
         m_mixProcess.disconnect(this);
         m_mixProcess.kill();
@@ -73,16 +109,50 @@ Backend::~Backend() {
     }
 }
 
+void Backend::failCatalog(const QString &message) {
+    if (m_fontsReady)
+        return;
+    m_catalogTimer.stop();
+    m_catalogError = message;
+    // Set before killing, so the finished handler sees the error is already
+    // published and does not report a second result.
+    m_fontsReady = true;
+    if (m_catalogProcess.state() != QProcess::NotRunning) {
+        m_catalogProcess.kill();
+        m_catalogProcess.waitForFinished(1000);
+    }
+    emit catalogErrorChanged();
+    emit fontsChanged();
+}
+
 void Backend::setupMixer() {
+    m_mixTimer.setSingleShot(true);
+    connect(&m_mixTimer, &QTimer::timeout, this, [this] {
+        if (m_busy)
+            abortMix(QString("The mixer did not finish within %1 minutes")
+                         .arg(ProcessLimits::mixerTimeoutMs / 60000));
+    });
     connect(&m_mixProcess, &QProcess::started, this, [this] {
         // The script arrives on stdin, so no file is dropped on disk for it.
         m_mixProcess.write(m_mixScript);
         m_mixProcess.closeWriteChannel();
     });
     connect(&m_mixProcess, &QProcess::readyReadStandardOutput, this, [this] {
-        m_mixOutput += m_mixProcess.readAllStandardOutput();
+        const QByteArray chunk = m_mixProcess.readAllStandardOutput();
+        if (!m_busy)
+            return;
+        if (m_mixOutput.size() + chunk.size() > ProcessLimits::mixerOutput) {
+            abortMix("The mixer produced too much output.");
+            return;
+        }
+        m_mixOutput += chunk;
     });
-    connect(&m_mixProcess, &QProcess::readyReadStandardError, this, [this] { readMixErrors(false); });
+    connect(&m_mixProcess, &QProcess::readyReadStandardError, this, [this] {
+        if (m_busy)
+            readMixErrors(false);
+        else
+            m_mixProcess.readAllStandardError();
+    });
     connect(&m_mixProcess, &QProcess::finished, this, &Backend::handleMixFinished);
     connect(&m_mixProcess, &QProcess::errorOccurred, this, &Backend::handleMixError);
 }
@@ -221,6 +291,7 @@ void Backend::mix() {
     setError({});
     m_mixOutput.clear();
     m_mixErrorBuffer.clear();
+    m_mixErrorBytes = 0;
     m_mixErrorLines.clear();
     m_progress = 0;
     m_stage = "drawing";
@@ -236,12 +307,23 @@ void Backend::mix() {
 
     // The app stays up, windowless, until the font has finished installing.
     m_locker = std::make_unique<QEventLoopLocker>();
+    m_mixTimer.start(ProcessLimits::mixerTimeoutMs);
     m_mixProcess.start(pythonInterpreter(),
                        {"-", QString::fromUtf8(payloadFor(*wide, *narrow, m_family))});
 }
 
 void Backend::readMixErrors(bool flush) {
-    m_mixErrorBuffer += m_mixProcess.readAllStandardError();
+    if (!m_busy) {
+        m_mixProcess.readAllStandardError();
+        return;
+    }
+    const QByteArray chunk = m_mixProcess.readAllStandardError();
+    if (m_mixErrorBytes + chunk.size() > ProcessLimits::mixerError) {
+        abortMix("The mixer produced too much error output.");
+        return;
+    }
+    m_mixErrorBytes += chunk.size();
+    m_mixErrorBuffer += chunk;
     auto handleLine = [this](const QByteArray &raw) {
         const QString line = QString::fromUtf8(raw).trimmed();
         if (line.isEmpty())
@@ -276,11 +358,34 @@ void Backend::handleMixError(QProcess::ProcessError error) {
     finishMix(false);
 }
 
+void Backend::abortMix(const QString &message) {
+    if (!m_busy)
+        return;
+    setError(message);
+    // Clear busy before killing, so finished()/errorOccurred() cannot publish
+    // a second result while the process shuts down.
+    m_busy = false;
+    if (m_mixProcess.state() != QProcess::NotRunning) {
+        m_mixProcess.kill();
+        m_mixProcess.waitForFinished(1000);
+    }
+    finishMix(false);
+}
+
 void Backend::handleMixFinished(int exitCode, QProcess::ExitStatus status) {
     if (!m_busy)
         return;
-    m_mixOutput += m_mixProcess.readAllStandardOutput();
+    m_mixTimer.stop();
+    const QByteArray rest = m_mixProcess.readAllStandardOutput();
+    if (m_mixOutput.size() + rest.size() > ProcessLimits::mixerOutput) {
+        setError("The mixer produced too much output.");
+        finishMix(false);
+        return;
+    }
+    m_mixOutput += rest;
     readMixErrors(true);
+    if (!m_busy)
+        return;
 
     bool success = false;
     if (status == QProcess::NormalExit && exitCode == 0) {
@@ -327,6 +432,7 @@ void Backend::handleMixFinished(int exitCode, QProcess::ExitStatus status) {
 }
 
 void Backend::finishMix(bool success) {
+    m_mixTimer.stop();
     m_busy = false;
     m_locker.reset();
     if (success) {
