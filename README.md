@@ -1,6 +1,6 @@
 # Font Mix
 
-![Font Mix after mixing Noto Sans CJK TC with JetBrainsMono Nerd Font into a 2:1 monospaced family](docs/screenshot.png)
+![Font Mix — mix a wide CJK font with a narrow monospaced font into a true 2:1 family](preview.png)
 
 Font Mix combines two fonts — a wide CJK font and a narrow Latin font — into
 one new monospaced family laid out on a true **2:1 grid**, in the spirit of
@@ -11,6 +11,50 @@ installed for the user and registered with fontconfig as `spacing=100`.
 Pick a wide font (CJK faces are tagged) and a narrow font (monospaced faces are
 tagged), name the output family, press **Mix**, and preview the result in the
 window straight away. Both lists are searchable by family or style.
+
+Application id: `copy0401.font-mix` · Plugin manifest: [`manifest.json`](manifest.json).
+Marketplace and submission documents: [`docs/publish.md`](docs/publish.md),
+[`docs/marketplace-submission.md`](docs/marketplace-submission.md),
+[`docs/app-id.md`](docs/app-id.md).
+
+## Install
+
+Font Mix is a native Qt Quick desktop app. This repository is both the app
+source and its plugin-marketplace entry: a small `menu` plugin
+([`Plugin.qml`](Plugin.qml)) launches the installed `fontmix` binary. Until a
+`fontmix` package lands in `omacom/omarchy-pkgs`, build and install the app
+from source:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix ~/.local
+omarchy plugin add https://github.com/copy0401/omarchy-font-mix.git --enable --yes
+```
+
+The plugin is a `menu` entry in the Omarchy shell (`copy0401.font-mix`) that
+launches the installed `fontmix` binary. Start the app from the launcher as
+**Font Mix**, from that menu, or with the `fontmix` command.
+
+## Uninstall
+
+```sh
+omarchy plugin remove copy0401.font-mix --yes
+xargs rm < build/install_manifest.txt
+```
+
+If the app was installed from a package instead, remove it with
+`sudo pacman -R fontmix`. Removing the app does not delete mixed fonts you
+created: those live in `~/.local/share/fonts/fontmix/`, with scan rules in
+`~/.config/fontconfig/conf.d/99-fontmix-*.conf`; delete them by hand and run
+`fc-cache -f` if you want them gone.
+
+## External dependencies
+
+- Build: CMake, Make, a C++17 compiler (`base-devel` and `cmake` on Arch)
+- Runtime: `qt6-base`, `qt6-declarative`, `qt6-svg`, `qt6-wayland` — the Qt Quick window and icon engine
+- `python-fonttools` — the mixing engine (`src/mixer.py`, run with `/usr/bin/python3`)
+- `fontconfig` — font listing, the font cache, and the `spacing=100` scan rules
 
 ## Shortcuts
 
@@ -101,8 +145,9 @@ bin/test                              # build and run the offscreen tests
 cmake --install build --prefix ~/.local
 ```
 
-Installing puts `fontmix` in `~/.local/bin`, adds `fontmix.desktop` to the app
-launcher as **Font Mix**, and installs the scalable icon. The test suite covers
+Installing puts `fontmix` in `~/.local/bin`, adds
+`copy0401.font-mix.desktop` to the app launcher as **Font Mix**, and installs
+the scalable icon. The test suite covers
 catalog parsing and ordering, default picks, the mix payload, a full isolated
 mix with synthetic fonts (fontconfig spacing 100 and 2:1 advances verified),
 error reporting, theme and language following, catalog consistency, and the
@@ -123,7 +168,9 @@ real window driven by keyboard and text input.
 
 The interface follows Omarchy's Setup > Region > Language live, including
 right-to-left layout. Catalogs live in `src/i18n/`: English (`en`), Traditional
-Chinese (`zh-TW`), Simplified Chinese (`zh-CN`), and Danish (`da`). Add a new
+Chinese (`zh-TW`), Simplified Chinese (`zh-CN`), Japanese (`ja`), Korean
+(`ko`), and Danish (`da`). Add a new
 language by copying `src/i18n/en.json`, translating its values, and adding it
 to `src/resources.qrc`; `en.json` is checked to list exactly the strings the
-sources translate.
+sources translate. The desktop file carries the same languages in
+`Name[<code>]`/`Comment[<code>]`.

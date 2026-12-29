@@ -30,18 +30,20 @@ int main(int argc, char *argv[]) {
     if (cliCommand()) {
         QCoreApplication app(argc, argv);
         app.setApplicationName("fontmix");
-        app.setApplicationVersion("0.1.0");
+        app.setApplicationVersion("0.2.0");
         return runCli(app.arguments());
     }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("fontmix");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
-    // Matches the window to fontmix.desktop, so the compositor (Wayland app_id)
-    // and the launcher pick up the installed icon. The compiled-in copy covers
-    // a run from build/, and needs qt6-svg's icon engine.
-    app.setDesktopFileName("fontmix");
+    // Matches the window to copy0401.font-mix.desktop, so the compositor
+    // (Wayland app_id) and the launcher pick up the installed icon. The
+    // compiled-in copy covers a run from build/, and needs qt6-svg's icon
+    // engine.
+    app.setApplicationDisplayName("Font Mix");
+    app.setDesktopFileName("copy0401.font-mix");
     app.setWindowIcon(QIcon::fromTheme("fontmix", QIcon(":/fontmix.svg")));
 
     QQuickStyle::setStyle("Material");

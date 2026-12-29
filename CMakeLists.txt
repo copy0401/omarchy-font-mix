@@ -35,6 +35,6 @@ set_tests_properties(fontmix_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscr
 # before it is packaged; a package installs the same files under /usr.
 include(GNUInstallDirs)
 install(TARGETS fontmix RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES share/fontmix.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES share/copy0401.font-mix.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/fontmix.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/fontmix)

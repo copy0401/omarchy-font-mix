@@ -2,6 +2,7 @@
 
 #include "fontcatalog.h"
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -203,7 +204,7 @@ int runCli(const QStringList &arguments) {
         return 0;
     }
     if (command == "--version" || command == "version") {
-        out() << "fontmix 0.1.0\n";
+        out() << "fontmix " << QCoreApplication::applicationVersion() << "\n";
         out().flush();
         return 0;
     }
